@@ -1,0 +1,11 @@
+Package {
+    name: "rerun"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    entry: "rerun.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,162 @@
+/// `blood-watchexec`: run a command again whenever files change.
+namespace rerun
+
+/// Run a command, then run it again whenever files change.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "w", value_name: "PATH", help: "Folder or file to watch; repeat for more [default: .]")
+    watch: Vec<str>,
+    @cli.Command(short: "e", value_name: "EXTS", help: "Only react to these extensions, such as js,css")
+    exts: Vec<str>,
+    @cli.Command(short: "f", value_name: "GLOB", help: "Only react to paths that match; repeat for more")
+    filter: Vec<str>,
+    @cli.Command(short: "i", value_name: "GLOB", help: "Never react to paths that match; repeat for more")
+    ignore: Vec<str>,
+    @cli.Command(short: "r", help: "Restart the command if it is still running; same as --on-busy-update restart")
+    restart: bool,
+    @cli.Command(short: "o", value_name: "MODE", help: "When files change during a run: do-nothing, queue or restart", default: "do-nothing")
+    on_busy_update: str,
+    @cli.Command(short: "p", help: "Wait for the first change before running")
+    postpone: bool,
+    @cli.Command(short: "c", help: "Clear the screen before each run")
+    clear: bool,
+    @cli.Command(short: "d", value_name: "MS", help: "Wait this long for more changes before running", default: "50")
+    debounce: u64,
+    @cli.Command(value_name: "SECONDS", help: "Kill a command that has not stopped after this long", default: "10")
+    stop_timeout: u64,
+    @cli.Command(short: "n", help: "Run the program directly, not through sh")
+    no_shell: bool,
+    @cli.Command(help: "React to files in .gitignore and .ignore too")
+    no_vcs_ignore: bool,
+    @cli.Command(help: "React to editor, system and version-control files too")
+    no_default_ignore: bool,
+    @cli.Command(short: "q", help: "Print nothing but the command's own output")
+    quiet: bool,
+    @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, value_name: "COMMAND", help: "The command to run")
+    command: Vec<str>,
+}
+
+pub struct Refused { pub why: str }
+
+pub fn busy(a: Args) -> Busy fails { Refused } {
+    if a.restart { return Busy.Restart }
+    match a.on_busy_update {
+        "do-nothing" => Busy.Ignore,
+        "queue" => Busy.Queue,
+        "restart" => Busy.Restart,
+        other => fail Refused { why: "--on-busy-update must be do-nothing, queue or restart, not $other" },
+    }
+}
+
+pub fn job(a: Args) -> Job fails { Refused } {
+    if a.command.len() == 0 { fail Refused { why: "expected a command to run; see --help" } }
+    if a.debounce > 60_000 { fail Refused { why: "--debounce can be at most 60000" } }
+    if a.stop_timeout > 3600 { fail Refused { why: "--stop-timeout can be at most 3600" } }
+    let shown = std.text.join(a.command, " ")
+    let argv: Vec<str> = if a.no_shell { a.command.clone() } else { ["sh", "-c", shown.clone()] }
+    Job { argv, shown, busy: busy(a)?, stop_ms: a.stop_timeout * 1000, clear: a.clear, quiet: a.quiet }
+}
+
+/// Sorts what to watch into folders and single files.
+pub fn filter(a: Args) -> Filter needs { std.sys.Fs } fails { Refused } {
+    let f = Filter { roots: [], files: [], extensions: extensions(a.exts), only: [] }
+    for g in a.filter { f.only.push(walk.Glob.parse(g)) }
+    let given: Vec<str> = if a.watch.len() == 0 { ["."] } else { a.watch.clone() }
+    for w in given {
+        let real = try { std.sys.Fs.resolve(w)? } catch { _ => fail Refused { why: "cannot watch $w: no such file or folder" } }
+        let info = try { std.sys.Fs.stat(real)? } catch { _ => fail Refused { why: "cannot watch $w" } }
+        if info.kind == std.sys.FileKind.Dir { f.roots.push(real) } else { f.files.push(real) }
+    }
+    f
+}
+
+/// The folder a path is in.
+priv fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
+
+/// Waits for changes and keeps the command running as asked, until a signal ends it.
+priv fn follow(mut w: watch.Watch, f: Filter, j: Job, a: Args, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let child: Option<std.sys.IoChild> = Option.None
+    let due = !a.postpone
+    // Changes seen before this time were most likely made by the run that just ended.
+    let settled: u64 = 0
+    let broken: Option<std.sys.IoError> = Option.None
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    while broken is .None {
+        if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { break }
+        let ended: Option<std.sys.Exit> = Option.None
+        let running = std.mem.replace<Option<std.sys.IoChild>>(mut child, Option.None)
+        if move running is .Some(c) {
+            let state = try c.try_wait()
+            if state is .Ok(.None) {
+                let empty = std.mem.replace<Option<std.sys.IoChild>>(mut child, Option.Some(move c))
+                if move empty is .Some(o) { o.abort() }
+            } else {
+                ended = if state is .Ok(.Some(e)) { Option.Some(e) } else { Option.Some(std.sys.Exit.Unknown) }
+                c.abort()
+            }
+        }
+        if ended is .Some(e) {
+            finished(j, e)
+            if j.busy == Busy.Ignore { settled = std.sys.Clock.now() + (a.debounce + 100) * 1_000_000 }
+        }
+        if due && child is .None {
+            due = false
+            let old = std.mem.replace<Option<std.sys.IoChild>>(mut child, start(j))
+            if move old is .Some(o) { o.abort() }
+        }
+        batch.clear()
+        lost.clear()
+        let got = try w.next_batch(mut batch, 100)
+        if got is .Err(e) { broken = Option.Some(e.clone()) }
+        let _ = w.take_overflow(mut lost)
+        let hit = lost.len() > 0
+        for e in batch { if f.wants(e.path) { hit = true } }
+        if !hit { continue }
+        if child is .None { if std.sys.Clock.now() >= settled { due = true }; continue }
+        match j.busy {
+            Busy.Ignore => {}
+            Busy.Queue => { due = true }
+            Busy.Restart => {
+                due = true
+                let old = std.mem.replace<Option<std.sys.IoChild>>(mut child, Option.None)
+                if move old is .Some(c) { stop(j, move c) }
+            }
+        }
+    }
+    if move child is .Some(c) { stop(j, move c) }
+    if broken is .Some(e) { fail e.clone() }
+}
+
+pub fn run(a: Args)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+    fails { Refused, std.sys.IoError }
+{
+    let j = job(a)?
+    let f = filter(a)?
+    let w = watch.Watch.open(watch.Config { ignore: ignores(a.ignore, !a.no_default_ignore), coalesce_ms: a.debounce, gitignore: !a.no_vcs_ignore })?
+    defer watch.Watch.close(move w)
+    let folders = f.roots.clone()
+    for one in f.files { let p = parent(one); if !folders.contains(p) { folders.push(p) } }
+    for d in folders { if w.attach(d) is .None { fail Refused { why: "cannot watch $d" } } }
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    let end = try follow(mut w, f, j, a, signals)
+    std.sys.SignalWatcher.close(move signals)?
+    end?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try {
+            run(cli.parse_versioned<Args>("blood-watchexec", "0.1.0", std.os.args())?)?
+            0
+        } catch {
+            Refused { why } => { std.sys.Stdio.eprintln("blood-watchexec: $why"); 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("blood-watchexec: $path: $kind"); 2 },
+            u => cli.report(u),
+        }
+    }
+}

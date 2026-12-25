@@ -1,0 +1,52 @@
+namespace rerun
+
+/// What to do when files change while the command is still running.
+@derive(Copy, std.Eq)
+pub enum Busy { Ignore, Queue, Restart }
+
+pub struct Job {
+    /// The program and its arguments.
+    pub argv: Vec<str>,
+    /// How the command is named in messages.
+    pub shown: str,
+    pub busy: Busy,
+    pub stop_ms: u64,
+    pub clear: bool,
+    pub quiet: bool,
+}
+
+priv fn say(job: Job, text: str) needs { std.sys.Stdio } {
+    if !job.quiet { std.sys.Stdio.eprintln("[$text]") }
+}
+
+/// Starts the command in its own process group, so that stopping it also stops what it started.
+pub fn start(job: Job) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
+    if job.clear { let _ = try std.sys.Stdio.write_out("\x1b[2J\x1b[3J\x1b[H") }
+    say(job, "Running: ${job.shown}")
+    let cmd = std.sys.command(job.argv[0])
+    cmd.args = job.argv[1..].to_vec()
+    let how = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit,
+        own_group: true, reset_sigpipe: true,
+    }
+    try { Option.Some(std.sys.spawn_io(cmd, how)?) } catch {
+        std.sys.IoError { kind, path: _ } => { std.sys.Stdio.eprintln("blood-watchexec: cannot run ${job.argv[0]}: $kind"); Option.None }
+    }
+}
+
+pub fn finished(job: Job, exit: std.sys.Exit) needs { std.sys.Stdio } {
+    match exit {
+        std.sys.Exit.Code { code } => say(job, if code == 0 { "Command was successful" } else { "Command exited with $code" }),
+        std.sys.Exit.Signal { number } => say(job, "Command was killed by signal $number"),
+        std.sys.Exit.Unknown => say(job, "Command ended"),
+    }
+}
+
+/// Asks the command to stop, then kills whatever is left of its process group.
+pub fn stop(job: Job, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let ask = std.sys.command("kill")
+    ask.args = ["-TERM", "--", "-${child.pid()}"]
+    let _ = try std.sys.Process.run_status(ask)
+    let _ = try child.wait_within(job.stop_ms * 1_000_000)
+    child.abort()
+}

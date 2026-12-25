@@ -1,0 +1,42 @@
+namespace rerun
+
+priv fn plain(roots: Vec<str>) -> Filter { Filter { roots: roots.clone(), files: [], extensions: [], only: [] } }
+
+test "extensions may be repeated, comma-separated and dotted" {
+    assert extensions(["js, .css", "rs", ""]) == ["js", "css", "rs"]
+}
+
+test "a folder does not contain its lookalikes or itself" {
+    assert under("/a/b", "/a/b/c.txt") == Option.Some("c.txt")
+    assert under("/a/b", "/a/bc/c.txt") is .None
+    assert under("/a/b", "/a/b") is .None
+    assert under("/", "/etc/hosts") == Option.Some("etc/hosts")
+}
+
+test "without filters every file under a root counts" {
+    let f = plain(["/p"])
+    assert f.wants("/p/src/x")
+    assert !f.wants("/q/x")
+}
+
+test "extensions and globs each let a file in" {
+    let f = plain(["/p"])
+    f.extensions = ["rs"]
+    f.only = [walk.Glob.parse("docs/*.md")]
+    assert f.wants("/p/src/main.rs")
+    assert f.wants("/p/docs/a.md")
+    assert !f.wants("/p/a.md")
+    assert !f.wants("/p/mainrs")
+}
+
+test "a watched file does not bring in its neighbours" {
+    let f = plain([])
+    f.files = ["/p/one"]
+    assert f.wants("/p/one")
+    assert !f.wants("/p/two")
+}
+
+test "the defaults can be turned off but the user's patterns stay" {
+    assert ignores(["*.log"], false) == ["*.log"]
+    assert ignores(["*.log"], true).contains(".git")
+}

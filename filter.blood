@@ -1,0 +1,58 @@
+namespace rerun
+
+/// Editor, system and version-control files that change without anyone wanting a re-run.
+priv fn noise() -> Vec<str> {
+    [".git", ".hg", ".svn", ".jj", ".DS_Store", "*.swp", "*.swx", "*~", "#*#", ".#*", "__pycache__", "*.pyc"]
+}
+
+/// Which changed paths count.
+pub struct Filter {
+    /// Watched folders, as real absolute paths.
+    pub roots: Vec<str>,
+    /// Watched single files, as real absolute paths. Their folders are watched, but only for these.
+    pub files: Vec<str>,
+    pub extensions: Vec<str>,
+    pub only: Vec<walk.Glob>,
+}
+
+/// What the watcher should skip: the built-in noise, then the user's own patterns.
+pub fn ignores(extra: Vec<str>, defaults: bool) -> Vec<str> {
+    let out: Vec<str> = if defaults { noise() } else { [] }
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+/// `"rs,.toml"` and repeated flags as plain extensions.
+pub fn extensions(given: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in given {
+        for part in g.split(",") {
+            let e = part.trim()
+            let bare = if e.starts_with(".") { e[1..].clone() } else { e.clone() }
+            if bare.len() > 0 { out.push(bare) }
+        }
+    }
+    out
+}
+
+/// `path` relative to `root`, or none when it is outside.
+pub fn under(root: str, path: str) -> Option<str> {
+    if root == "/" { return Option.Some(path[1..].clone()) }
+    if path.starts_with(root) && path.len() > root.len() + 1 && path[root.len()..root.len() + 1] == "/" {
+        return Option.Some(path[root.len() + 1..].clone())
+    }
+    Option.None
+}
+
+/// Whether a change to `path` should run the command.
+pub fn Filter.wants(f: Filter, path: str) -> bool {
+    for one in f.files { if one == path { return true } }
+    for root in f.roots {
+        if under(root, path) is .Some(rel) {
+            if f.extensions.len() == 0 && f.only.len() == 0 { return true }
+            for e in f.extensions { if rel.ends_with(".$e") { return true } }
+            for g in f.only { if g.matches(rel, walk.EntryKind.File) { return true } }
+        }
+    }
+    false
+}
